@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="robots" content="noindex, nofollow">
+<title>Admin — RokoShots</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,400;0,500;0,600;1,400;1,500&family=Inter:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="home.css">
+<link rel="stylesheet" href="admin.css">
+</head>
+<body class="home-body adm-body">
+
+<!-- ===================== LOGIN GATE ===================== -->
+<div class="adm-gate" id="admGate">
+  <div class="adm-gate-card">
+    <span class="rk-eyebrow">RokoShots</span>
+    <h1 class="adm-gate-title">Client Manager</h1>
+    <p class="adm-gate-sub">Sign in to add customers and set the order they appear in on the public Clients page.</p>
+
+    <form id="admLoginForm" autocomplete="off" novalidate>
+      <div class="bf-field">
+        <label for="admEmail">Email</label>
+        <input type="email" id="admEmail" name="email" placeholder="info@rokoshots.hu" required>
+      </div>
+      <div class="bf-field">
+        <label for="admPassword">Password</label>
+        <input type="password" id="admPassword" name="password" placeholder="••••••••" required>
+      </div>
+      <button type="submit" class="rk-pill adm-gate-btn">Sign In</button>
+      <p class="adm-note" id="admLoginNote" role="status"></p>
+    </form>
+
+    <p class="adm-gate-foot">
+      Design preview — any email and password unlocks the dashboard.
+      Real authentication gets wired up in the next step.
+    </p>
+  </div>
+</div>
+
+<!-- ===================== DASHBOARD ===================== -->
+<div class="adm-shell" id="admShell" hidden>
+
+  <header class="adm-topbar">
+    <div class="adm-topbar-left">
+      <a href="index.html" class="rk-logo">Rokoshots</a>
+      <span class="adm-badge">Admin</span>
+    </div>
+    <div class="adm-topbar-right">
+      <span class="adm-save-state" id="admSaveState">All changes saved</span>
+      <a href="clients.html" target="_blank" rel="noopener" class="adm-ghost-btn">View Page &#8599;</a>
+      <button type="button" class="adm-ghost-btn" id="admLogout">Sign Out</button>
+    </div>
+  </header>
+
+  <main class="adm-main">
+
+    <div class="adm-head">
+      <div class="adm-head-copy">
+        <span class="rk-eyebrow">Clients Page</span>
+        <h1 class="adm-title">Client Manager</h1>
+        <p class="adm-sub">Drag a row by its handle to set the order customers appear in. The top row shows first on the public page.</p>
+      </div>
+      <div class="adm-head-actions">
+        <div class="adm-stat"><strong id="admStatClients">0</strong><span>Clients</span></div>
+        <div class="adm-stat"><strong id="admStatPhotos">0</strong><span>Photos</span></div>
+        <button type="button" class="rk-pill" id="admAddBtn">+ Add Client</button>
+      </div>
+    </div>
+
+    <div class="adm-grid">
+
+      <!-- ---------- LEFT: ordered roster ---------- -->
+      <section class="adm-panel">
+        <div class="adm-panel-head">
+          <h2 class="adm-panel-title">Display Order</h2>
+          <input type="search" id="admSearch" class="adm-search" placeholder="Search clients…" aria-label="Search clients">
+        </div>
+
+        <ol class="adm-list" id="admList"></ol>
+
+        <p class="adm-empty" id="admEmpty" hidden>
+          No clients yet. Use <strong>+ Add Client</strong> to create the first one.
+        </p>
+        <p class="adm-empty" id="admNoResults" hidden>
+          No clients match that search.
+        </p>
+      </section>
+
+      <!-- ---------- RIGHT: editor ---------- -->
+      <section class="adm-panel adm-editor" id="admEditor">
+
+        <!-- Shown when nothing is selected -->
+        <div class="adm-editor-idle" id="admEditorIdle">
+          <div class="adm-editor-idle-mark">&#9671;</div>
+          <h2 class="adm-panel-title">No client selected</h2>
+          <p>Pick a client from the list to edit its name, logo and photos — or add a new one.</p>
+          <button type="button" class="rk-pill" id="admAddBtnEmpty">+ Add Client</button>
+        </div>
+
+        <!-- The actual editor -->
+        <form class="adm-editor-form" id="admEditorForm" autocomplete="off" novalidate hidden>
+          <div class="adm-panel-head">
+            <h2 class="adm-panel-title" id="admEditorTitle">Edit Client</h2>
+            <button type="button" class="adm-icon-btn" id="admEditorClose" aria-label="Close editor">&#10005;</button>
+          </div>
+
+          <div class="bf-field">
+            <label for="admName">Customer Name</label>
+            <input type="text" id="admName" name="name" placeholder="e.g. Avalon Hotel &amp; Spa" required>
+          </div>
+
+          <div class="bf-field">
+            <label for="admPosition">Position On Page</label>
+            <select id="admPosition" name="position"></select>
+            <span class="adm-hint">Where this customer sits in the list, top to bottom.</span>
+          </div>
+
+          <!-- Logo -->
+          <div class="adm-field-block">
+            <label class="adm-block-label" for="admLogoInput">Logo <span class="adm-optional">optional</span></label>
+            <div class="adm-logo-row">
+              <div class="adm-logo-preview" id="admLogoPreview">
+                <span class="adm-logo-placeholder">No logo</span>
+              </div>
+              <div class="adm-logo-actions">
+                <label class="adm-file-btn" for="admLogoInput">Choose file</label>
+                <input type="file" id="admLogoInput" accept="image/*" hidden>
+                <button type="button" class="adm-text-btn adm-danger-text" id="admLogoRemove" hidden>Remove</button>
+                <span class="adm-hint">SVG or PNG with a transparent background works best.</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Photos -->
+          <div class="adm-field-block">
+            <label class="adm-block-label">
+              Photos <span class="adm-count-chip" id="admPhotoChip">0</span>
+            </label>
+
+            <div class="adm-dropzone" id="admDropzone" tabindex="0" role="button"
+                 aria-label="Add photos — drag files here or press Enter to browse">
+              <div class="adm-dropzone-mark">&#8679;</div>
+              <p class="adm-dropzone-main">Drag photos here</p>
+              <p class="adm-dropzone-sub">or <span class="adm-dropzone-link">browse your files</span> — JPG, PNG or WEBP</p>
+              <input type="file" id="admPhotoInput" accept="image/*" multiple hidden>
+            </div>
+
+            <p class="adm-hint adm-photos-hint">Drag thumbnails to reorder. The first photo leads the row on the public page.</p>
+            <ul class="adm-thumbs" id="admThumbs"></ul>
+          </div>
+
+          <div class="adm-editor-foot">
+            <button type="button" class="adm-text-btn adm-danger-text" id="admDeleteBtn">Delete Client</button>
+            <div class="adm-editor-foot-right">
+              <button type="button" class="adm-text-btn" id="admCancelBtn">Cancel</button>
+              <button type="submit" class="rk-pill adm-save-btn">Save Client</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+    </div>
+
+    <!-- Hand-off strip: shows the data the public page will consume -->
+    <section class="adm-handoff">
+      <div class="adm-handoff-copy">
+        <span class="rk-eyebrow">Not Connected Yet</span>
+        <p>Changes are saved in this browser only. Export the roster to hand it to the site, or reset back to what <code>clients.js</code> ships with today.</p>
+      </div>
+      <div class="adm-handoff-actions">
+        <button type="button" class="adm-ghost-btn" id="admExportBtn">Export JSON</button>
+        <button type="button" class="adm-ghost-btn" id="admResetBtn">Reset To Current Site</button>
+      </div>
+    </section>
+
+  </main>
+
+  <footer class="rk-footer">
+    <div class="rk-wrap">
+      <a href="index.html" class="rk-footer-logo">Rokoshots</a>
+      <span class="rk-footer-copy">Admin &middot; Internal use only</span>
+    </div>
+  </footer>
+</div>
+
+<!-- ===================== CONFIRM MODAL ===================== -->
+<div class="adm-modal" id="admModal" hidden>
+  <div class="adm-modal-card" role="dialog" aria-modal="true" aria-labelledby="admModalTitle">
+    <h2 class="adm-modal-title" id="admModalTitle">Delete this client?</h2>
+    <p class="adm-modal-text" id="admModalText"></p>
+    <div class="adm-modal-actions">
+      <button type="button" class="adm-text-btn" id="admModalCancel">Cancel</button>
+      <button type="button" class="rk-pill adm-modal-confirm" id="admModalConfirm">Delete</button>
+    </div>
+  </div>
+</div>
+
+<div class="adm-toast" id="admToast" role="status" aria-live="polite"></div>
+
+<script src="admin.js"></script>
+</body>
+</html>
