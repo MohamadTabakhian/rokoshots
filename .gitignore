@@ -4,6 +4,9 @@ server/.env
 server/*.db
 server/*.db-journal
 server/*.db-wal
+# Operator-uploaded photos and logos plus their generated derivatives.
+# These are site content, not source — back them up with the database.
+server/uploads/
 server/__pycache__/
 server/venv/
 *.pyc

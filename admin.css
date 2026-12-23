@@ -327,19 +327,9 @@
 .adm-dropzone.is-over{
   border-color:var(--pill-bg); background:rgba(239,230,212,.07);
 }
-/* Inert until the upload endpoint lands — reads as unavailable rather than
-   broken, and does not invite a drop that would silently do nothing. */
-.adm-dropzone.is-disabled{
-  cursor:not-allowed; border-style:dashed; border-color:rgba(243,236,222,.12);
-  opacity:.55;
-}
-.adm-dropzone.is-disabled:hover{ background:none; border-color:rgba(243,236,222,.12); }
-
-.adm-file-btn.is-disabled{
-  opacity:.45; cursor:not-allowed;
-}
-.adm-file-btn.is-disabled:hover{
-  color:var(--cream-dim); background:transparent; border-color:var(--line);
+/* While a batch is in flight the zone stops inviting more files. */
+.adm-dropzone.is-busy{
+  cursor:progress; opacity:.5; pointer-events:none;
 }
 
 .adm-dropzone-mark{ font-size:20px; color:var(--muted); line-height:1; margin-bottom:2px; }
@@ -350,6 +340,41 @@
 .adm-dropzone-link{ color:var(--cream-dim); border-bottom:1px solid var(--line); }
 
 .adm-photos-hint{ margin-top:-2px; }
+
+/* Upload progress */
+.adm-upload-progress{ display:flex; flex-direction:column; gap:7px; }
+.adm-upload-head{
+  display:flex; align-items:baseline; justify-content:space-between; gap:12px;
+  font-family:'Inter', sans-serif; font-size:11.5px; color:var(--cream-dim);
+}
+.adm-upload-name{
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0;
+}
+.adm-upload-count{
+  flex-shrink:0; font-family:'Space Mono', monospace; font-size:10px;
+  letter-spacing:.08em; color:var(--muted);
+}
+.adm-upload-track{
+  height:2px; background:var(--line); overflow:hidden;
+}
+.adm-upload-fill{
+  display:block; height:100%; width:0;
+  background:var(--pill-bg); transition:width .18s ease;
+}
+
+/* Per-file upload failures */
+.adm-upload-errors{
+  list-style:none; display:flex; flex-direction:column; gap:7px;
+  border-left:2px solid #d98b7a; padding:8px 0 8px 12px;
+}
+.adm-upload-errors li{
+  font-family:'Inter', sans-serif; font-size:12px; line-height:1.5;
+  color:var(--cream-dim);
+}
+.adm-upload-errors strong{
+  display:block; color:#e8a897; font-weight:600;
+  overflow-wrap:anywhere;
+}
 
 /* Thumbnails */
 .adm-thumbs{

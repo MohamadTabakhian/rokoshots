@@ -9,7 +9,9 @@ throwaway SQLite file and injected credentials; your real server/.env
 and bookings.db are never touched.
 """
 
+import io
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -20,7 +22,9 @@ sys.path.insert(0, str(SERVER_DIR))
 # Must be set before app is imported: it reads these at module scope.
 _tmp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
 _tmp_db.close()
+_tmp_uploads = tempfile.mkdtemp(prefix="rokoshots-uploads-")
 os.environ["ROKOSHOTS_DB"] = _tmp_db.name
+os.environ["ROKOSHOTS_UPLOADS"] = _tmp_uploads
 os.environ["SECRET_KEY"] = "test-key-never-used-in-production"
 os.environ["ADMIN_EMAIL"] = "info@rokoshots.hu"
 os.environ["TRUST_PROXY"] = "0"
@@ -33,8 +37,10 @@ os.environ["ADMIN_PASSWORD_HASH"] = generate_password_hash(PASSWORD, method="scr
 sys.argv = ["test_app.py", "--dev"]  # keeps the cookie usable over http
 
 import app as server  # noqa: E402
+import images  # noqa: E402
 from import_clients import import_clients  # noqa: E402
 from seed_clients import seed_clients  # noqa: E402
+from PIL import Image  # noqa: E402
 
 server.app.config.update(TESTING=True)
 
@@ -429,6 +435,352 @@ def test_import_update_flag():
 
 
 # ===================================================================== #
+# Uploads
+# ===================================================================== #
+def make_image(fmt="JPEG", size=(2400, 1600), colour=(180, 90, 40), mode="RGB", **save):
+    im = Image.new(mode, size, colour)
+    buf = io.BytesIO()
+    im.save(buf, fmt, **save)
+    return buf.getvalue()
+
+
+def exif_jpeg(size=(120, 60)):
+    """A JPEG carrying orientation=6 (rotate 90) plus GPS and camera tags."""
+    im = Image.new("RGB", size, (20, 140, 90))
+    exif = Image.Exif()
+    exif[0x0112] = 6                      # Orientation
+    exif[0x010F] = "ACME Cameras"         # Make
+    exif[0x0110] = "SuperShot 9000"       # Model
+    gps = exif.get_ifd(0x8825)
+    gps[1] = "N"
+    gps[2] = (47.0, 29.0, 54.0)           # Budapest-ish
+    gps[3] = "E"
+    gps[4] = (19.0, 2.0, 26.0)
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", exif=exif)
+    return buf.getvalue()
+
+
+def post_upload(client, token, data, filename="photo.jpg", route="photo"):
+    return client.post(
+        f"/api/uploads/{route}",
+        data={"file": (io.BytesIO(data), filename)},
+        content_type="multipart/form-data",
+        headers={"X-CSRF-Token": token},
+    )
+
+
+def upload_paths(filename):
+    return (server.UPLOAD_FULL / filename, server.UPLOAD_THUMB / filename)
+
+
+def test_upload_requires_auth_and_csrf():
+    anon = anon_client()
+    anon.get("/api/session")
+    r = post_upload(anon, "whatever", make_image())
+    check("photo upload without login -> 401", r.status_code == 401, r.status_code)
+    r = post_upload(anon, "whatever", make_image(), route="logo")
+    check("logo upload without login -> 401", r.status_code == 401, r.status_code)
+
+    admin, token = logged_in_client()
+    r = post_upload(admin, "wrong-token", make_image())
+    check("photo upload with bad CSRF -> 403", r.status_code == 403, r.status_code)
+    r = admin.post("/api/uploads/photo",
+                   data={"file": (io.BytesIO(make_image()), "a.jpg")},
+                   content_type="multipart/form-data")
+    check("photo upload with no CSRF -> 403", r.status_code == 403, r.status_code)
+
+
+def test_upload_produces_matching_derivatives():
+    admin, token = logged_in_client()
+    r = post_upload(admin, token, make_image(size=(4000, 3000)))
+    check("upload -> 201", r.status_code == 201, r.get_json())
+    name = r.get_json().get("filename", "")
+    check("returns a random .jpg name",
+          name.endswith(".jpg") and len(name) == 36, name)
+
+    full_path, thumb_path = upload_paths(name)
+    check("full derivative written", full_path.is_file(), full_path)
+    check("thumb derivative written", thumb_path.is_file(), thumb_path)
+
+    with Image.open(full_path) as im:
+        im.load()
+        check("full max edge is 1920", max(im.size) == images.FULL_EDGE, im.size)
+        check("full keeps aspect ratio", im.size == (1920, 1440), im.size)
+        check("full is RGB", im.mode == "RGB", im.mode)
+        check("full is progressive", bool(im.info.get("progressive")))
+        full_q = im.quantization
+    with Image.open(thumb_path) as im:
+        im.load()
+        check("thumb max edge is 640", max(im.size) == images.THUMB_EDGE, im.size)
+        check("thumb is RGB", im.mode == "RGB", im.mode)
+        check("thumb is progressive", bool(im.info.get("progressive")))
+        thumb_q = im.quantization
+
+    # Quantization tables must match the images already in optimized/.
+    def tables(path):
+        with Image.open(path) as im:
+            im.load()
+            return {k: tuple(v) for k, v in im.quantization.items()}
+
+    ref_full = SERVER_DIR.parent / "optimized" / "full" / "star1.jpg"
+    ref_thumb = SERVER_DIR.parent / "optimized" / "thumb" / "star1.jpg"
+    if ref_full.is_file():
+        check("full quality matches the existing optimized/full images",
+              {k: tuple(v) for k, v in full_q.items()} == tables(ref_full))
+    if ref_thumb.is_file():
+        check("thumb quality matches the existing optimized/thumb images",
+              {k: tuple(v) for k, v in thumb_q.items()} == tables(ref_thumb))
+
+
+def test_upload_filenames_are_random():
+    admin, token = logged_in_client()
+    payload = make_image(size=(400, 400))
+    names = {post_upload(admin, token, payload, "same-name.jpg").get_json()["filename"]
+             for _ in range(3)}
+    check("identical files get distinct random names", len(names) == 3, names)
+    check("original filename is discarded",
+          all("same-name" not in n for n in names), names)
+
+
+def test_exif_rotation_and_metadata_strip():
+    admin, token = logged_in_client()
+    r = post_upload(admin, token, exif_jpeg(size=(120, 60)))
+    check("exif photo accepted", r.status_code == 201, r.get_json())
+    name = r.get_json()["filename"]
+    full_path, _ = upload_paths(name)
+
+    with Image.open(full_path) as im:
+        im.load()
+        # Orientation 6 means the stored 120x60 should display as 60x120.
+        check("EXIF rotation applied to pixels", im.size == (60, 120), im.size)
+        exif = im.getexif()
+        check("no EXIF block in output", len(exif) == 0, dict(exif))
+        check("no GPS IFD in output", 0x8825 not in exif, dict(exif))
+        check("no raw exif bytes in info", im.info.get("exif") is None)
+        check("no ICC profile in output", im.info.get("icc_profile") is None)
+        raw = full_path.read_bytes()
+    check("camera make not present in file bytes", b"ACME Cameras" not in raw)
+    check("no EXIF APP1 marker in file bytes", b"Exif\x00\x00" not in raw)
+
+
+def test_rejects_non_images_and_liars():
+    admin, token = logged_in_client()
+    svg = b'<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg">' \
+          b'<script>alert(1)</script></svg>'
+    cases = [
+        ("SVG", svg, "logo.svg"),
+        ("SVG renamed to .jpg", svg, "sneaky.jpg"),
+        ("SVG renamed to .png", svg, "sneaky.png"),
+        ("PDF", b"%PDF-1.4\n%abc\n", "doc.pdf"),
+        ("plain text", b"just some text, definitely not an image", "note.jpg"),
+        ("GIF", b"GIF89a" + b"\x00" * 40, "anim.gif"),
+        ("BMP", b"BM" + b"\x00" * 40, "pic.bmp"),
+        ("zip", b"PK\x03\x04" + b"\x00" * 40, "bundle.zip"),
+        ("empty file", b"", "empty.jpg"),
+        ("truncated JPEG", make_image()[:200], "broken.jpg"),
+    ]
+    for label, payload, filename in cases:
+        r = post_upload(admin, token, payload, filename)
+        check(f"rejects {label} -> 400", r.status_code == 400, r.status_code)
+        check(f"{label} rejection has a message", bool(r.get_json().get("error")))
+
+    r = post_upload(admin, token, svg, "logo.svg", route="logo")
+    check("logo route rejects SVG too", r.status_code == 400, r.status_code)
+    check("SVG rejection names SVG specifically",
+          "SVG" in r.get_json().get("error", ""), r.get_json())
+
+    before = len(list(server.UPLOAD_FULL.iterdir()))
+    post_upload(admin, token, svg, "x.jpg")
+    check("rejected upload writes nothing to disk",
+          len(list(server.UPLOAD_FULL.iterdir())) == before)
+
+
+def test_accepts_png_and_webp():
+    admin, token = logged_in_client()
+    for fmt, filename in (("PNG", "a.png"), ("WEBP", "a.webp")):
+        r = post_upload(admin, token, make_image(fmt, size=(800, 600)), filename)
+        check(f"{fmt} accepted -> 201", r.status_code == 201, r.get_json())
+        name = r.get_json()["filename"]
+        check(f"{fmt} converted to .jpg", name.endswith(".jpg"), name)
+        with Image.open(upload_paths(name)[0]) as im:
+            check(f"{fmt} derivative is RGB", im.mode == "RGB", im.mode)
+
+    # Transparency must land on white, not black.
+    rgba = make_image("PNG", size=(300, 300), colour=(255, 0, 0, 0), mode="RGBA")
+    r = post_upload(admin, token, rgba, "alpha.png")
+    check("transparent PNG accepted", r.status_code == 201, r.get_json())
+    with Image.open(upload_paths(r.get_json()["filename"])[0]) as im:
+        im.load()
+        px = im.convert("RGB").getpixel((150, 150))
+        check("transparency flattened to white", all(c > 240 for c in px), px)
+
+
+def test_size_and_dimension_limits():
+    admin, token = logged_in_client()
+
+    # Longest-edge cap. Cheap to build: 16000x8 is only a few hundred KB.
+    r = post_upload(admin, token, make_image(size=(16000, 8)), "wide.jpg")
+    check("over-long edge rejected -> 400", r.status_code == 400, r.status_code)
+    check("edge rejection mentions the limit",
+          str(images.MAX_EDGE) in r.get_json().get("error", ""), r.get_json())
+
+    # Megapixel cap, lowered so the test does not allocate 150 MB.
+    original = images.MAX_PIXELS
+    images.MAX_PIXELS = 100_000
+    try:
+        r = post_upload(admin, token, make_image(size=(800, 600)), "big.jpg")
+        check("over-pixel-budget rejected -> 400", r.status_code == 400, r.status_code)
+    finally:
+        images.MAX_PIXELS = original
+
+    # Byte cap, likewise lowered rather than generating 40 MB.
+    original_bytes = images.MAX_UPLOAD_BYTES
+    images.MAX_UPLOAD_BYTES = 2048
+    try:
+        r = post_upload(admin, token, make_image(size=(900, 900)), "heavy.jpg")
+        check("oversized file rejected -> 400", r.status_code == 400, r.status_code)
+        check("size rejection mentions MB", "MB" in r.get_json().get("error", ""))
+    finally:
+        images.MAX_UPLOAD_BYTES = original_bytes
+
+    check("40MB is the configured per-file cap",
+          images.MAX_UPLOAD_BYTES == 40 * 1024 * 1024, images.MAX_UPLOAD_BYTES)
+
+
+def test_json_endpoints_keep_a_small_body_limit():
+    admin, token = logged_in_client()
+    r = admin.post("/api/clients",
+                   data=b'{"name":"' + b"x" * (2 * 1024 * 1024) + b'"}',
+                   content_type="application/json",
+                   headers={"X-CSRF-Token": token})
+    check("2MB JSON body rejected -> 413", r.status_code == 413, r.status_code)
+
+
+def test_uploads_are_served():
+    admin, token = logged_in_client()
+    name = post_upload(admin, token, make_image(size=(900, 600))).get_json()["filename"]
+
+    anon = anon_client()
+    for kind in ("thumb", "full"):
+        r = anon.get(f"/optimized/{kind}/{name}")
+        check(f"uploaded {kind} served -> 200", r.status_code == 200, r.status_code)
+        check(f"uploaded {kind} is a jpeg",
+              r.data[:3] == b"\xff\xd8\xff", r.data[:8])
+
+    check("repo image still served",
+          anon.get("/optimized/thumb/star1.jpg").status_code == 200)
+    check("unknown asset -> 404",
+          anon.get("/optimized/thumb/nope-not-here.jpg").status_code == 404)
+    for bad in ("../../server/.env", "..%2f..%2fserver%2f.env", "sub/dir.jpg"):
+        check(f"traversal '{bad}' blocked",
+              anon.get(f"/optimized/full/{bad}").status_code in (301, 308, 404),
+              anon.get(f"/optimized/full/{bad}").status_code)
+
+
+def test_logo_upload_and_cleanup():
+    reset_db()
+    admin, token = logged_in_client()
+    rgba = make_image("PNG", size=(600, 200), colour=(255, 255, 255, 0), mode="RGBA")
+    r = post_upload(admin, token, rgba, "logo.png", route="logo")
+    check("logo upload -> 201", r.status_code == 201, r.get_json())
+    logo = r.get_json()["logo"]
+    check("logo path is under uploads/logos/",
+          logo.startswith("uploads/logos/"), logo)
+
+    logo_file = server.UPLOAD_LOGOS / logo.split("/")[-1]
+    check("logo file written", logo_file.is_file(), logo_file)
+    with Image.open(logo_file) as im:
+        im.load()
+        check("logo keeps its alpha channel", im.mode == "RGBA", im.mode)
+        check("logo capped at 512px", max(im.size) <= images.LOGO_EDGE, im.size)
+    check("logo served over HTTP",
+          anon_client().get("/" + logo).status_code == 200)
+
+    cid = admin.post("/api/clients", json={"name": "LogoCo", "logo": logo},
+                     headers={"X-CSRF-Token": token}).get_json()["client"]["id"]
+    admin.put(f"/api/clients/{cid}", json={"logo": None},
+              headers={"X-CSRF-Token": token})
+    check("clearing the logo deletes its file", not logo_file.is_file())
+
+    # A bogus logo path must not be accepted at all.
+    for bad in ("../../../etc/passwd", "uploads/logos/../../app.py", "/etc/passwd"):
+        rr = admin.post("/api/clients", json={"name": "Bad", "logo": bad},
+                        headers={"X-CSRF-Token": token})
+        check(f"logo path '{bad}' rejected", rr.status_code == 400, rr.status_code)
+
+
+def test_deletes_only_uploaded_files():
+    reset_db()
+    admin, token = logged_in_client()
+    h = {"X-CSRF-Token": token}
+
+    name = post_upload(admin, token, make_image(size=(700, 500))).get_json()["filename"]
+    full_path, thumb_path = upload_paths(name)
+
+    repo_thumb = SERVER_DIR.parent / "optimized" / "thumb" / "star1.jpg"
+    repo_full = SERVER_DIR.parent / "optimized" / "full" / "star1.jpg"
+    repo_existed = repo_thumb.is_file() and repo_full.is_file()
+
+    # One uploaded photo next to a repo image on the same client.
+    cid = admin.post("/api/clients",
+                     json={"name": "Mixed", "photos": [name, "star1.jpg"]},
+                     headers=h).get_json()["client"]["id"]
+
+    conn = server.get_db()
+    flags = {r["filename"]: r["uploaded"] for r in conn.execute(
+        "SELECT filename, uploaded FROM client_photos WHERE client_id = ?", (cid,))}
+    conn.close()
+    check("uploaded photo flagged uploaded=1", flags.get(name) == 1, flags)
+    check("repo photo flagged uploaded=0", flags.get("star1.jpg") == 0, flags)
+
+    # Drop the uploaded one from the list -> its files go.
+    admin.put(f"/api/clients/{cid}", json={"photos": ["star1.jpg"]}, headers=h)
+    check("removing an uploaded photo deletes its full copy", not full_path.is_file())
+    check("removing an uploaded photo deletes its thumb", not thumb_path.is_file())
+    if repo_existed:
+        check("repo thumb untouched after photo removal", repo_thumb.is_file())
+        check("repo full untouched after photo removal", repo_full.is_file())
+
+    # Now delete a client holding both kinds.
+    name2 = post_upload(admin, token, make_image(size=(700, 500))).get_json()["filename"]
+    full2, thumb2 = upload_paths(name2)
+    cid2 = admin.post("/api/clients",
+                      json={"name": "Doomed", "photos": [name2, "star2.jpg"]},
+                      headers=h).get_json()["client"]["id"]
+    admin.delete(f"/api/clients/{cid2}", headers=h)
+    check("deleting a client removes its uploaded full", not full2.is_file())
+    check("deleting a client removes its uploaded thumb", not thumb2.is_file())
+    if repo_existed:
+        check("repo images survive client deletion",
+              repo_thumb.is_file() and repo_full.is_file()
+              and (SERVER_DIR.parent / "optimized" / "thumb" / "star2.jpg").is_file())
+
+    # A filename shared by two clients must not be deleted while still in use.
+    shared = post_upload(admin, token, make_image(size=(500, 500))).get_json()["filename"]
+    shared_full, _ = upload_paths(shared)
+    a = admin.post("/api/clients", json={"name": "ShareA", "photos": [shared]},
+                   headers=h).get_json()["client"]["id"]
+    admin.post("/api/clients", json={"name": "ShareB", "photos": [shared]}, headers=h)
+    admin.delete(f"/api/clients/{a}", headers=h)
+    check("file still referenced by another client is kept", shared_full.is_file())
+
+
+def test_is_managed_upload_guard():
+    """The predicate every delete path depends on."""
+    name = images.random_name(".jpg")
+    (server.UPLOAD_FULL / name).write_bytes(b"x")
+    try:
+        check("recognises a real upload", server.is_managed_upload(name) is True)
+    finally:
+        (server.UPLOAD_FULL / name).unlink()
+
+    for bad in ("star1.jpg", "../star1.jpg", "../../optimized/thumb/star1.jpg",
+                "/etc/passwd", "", ".hidden", "sub/file.jpg", "does-not-exist.jpg"):
+        check(f"refuses to manage '{bad}'", server.is_managed_upload(bad) is False)
+
+
+# ===================================================================== #
 # Static file exposure
 # ===================================================================== #
 def test_static_guards():
@@ -455,6 +807,12 @@ def main():
         test_writes_require_login, test_writes_require_csrf,
         test_create_and_validation, test_update, test_delete, test_ordering,
         test_import_is_idempotent, test_import_update_flag,
+        test_upload_requires_auth_and_csrf, test_upload_produces_matching_derivatives,
+        test_upload_filenames_are_random, test_exif_rotation_and_metadata_strip,
+        test_rejects_non_images_and_liars, test_accepts_png_and_webp,
+        test_size_and_dimension_limits, test_json_endpoints_keep_a_small_body_limit,
+        test_uploads_are_served, test_logo_upload_and_cleanup,
+        test_deletes_only_uploaded_files, test_is_managed_upload_guard,
         test_static_guards,
     ]
     for fn in tests:
@@ -479,3 +837,4 @@ if __name__ == "__main__":
         sys.exit(main())
     finally:
         os.unlink(_tmp_db.name)
+        shutil.rmtree(_tmp_uploads, ignore_errors=True)

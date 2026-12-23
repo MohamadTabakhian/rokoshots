@@ -16,6 +16,8 @@ from pathlib import Path, PurePosixPath
 from flask import Flask, abort, jsonify, request, send_from_directory, session
 from werkzeug.security import check_password_hash
 
+import images
+
 BASE_DIR = Path(__file__).parent      # server/
 SITE_DIR = BASE_DIR.parent            # project root — the static site
 ENV_PATH = BASE_DIR / ".env"
@@ -44,6 +46,19 @@ load_env(ENV_PATH)
 # name is historical — renaming it would strand the bookings already there.
 # ROKOSHOTS_DB overrides it; the test suite points it at a temp file.
 DB_PATH = Path(os.environ.get("ROKOSHOTS_DB") or BASE_DIR / "bookings.db")
+
+# Uploads live outside the repository. Derivatives are served from here as
+# a fallback behind optimized/, so an uploaded photo and one that shipped
+# with the site share a single URL shape and the pages need no special
+# casing. Nothing in this tree is ever committed.
+UPLOAD_DIR = Path(os.environ.get("ROKOSHOTS_UPLOADS") or BASE_DIR / "uploads")
+UPLOAD_FULL = UPLOAD_DIR / "full"
+UPLOAD_THUMB = UPLOAD_DIR / "thumb"
+UPLOAD_LOGOS = UPLOAD_DIR / "logos"
+for _d in (UPLOAD_FULL, UPLOAD_THUMB, UPLOAD_LOGOS):
+    _d.mkdir(parents=True, exist_ok=True)
+
+LOGO_URL_PREFIX = "uploads/logos/"
 
 # --dev relaxes exactly one thing: the Secure flag on the session cookie,
 # which a browser will not return over plain http://localhost.
@@ -75,8 +90,28 @@ app.config.update(
     SESSION_COOKIE_SAMESITE="Strict",        # not sent on cross-site requests
     SESSION_COOKIE_SECURE=(not DEV_MODE),    # HTTPS-only outside --dev
     PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
-    MAX_CONTENT_LENGTH=1 * 1024 * 1024,
+    # Headroom over the 40 MB per-file cap for multipart framing. Only the
+    # upload routes are allowed to use it — see limit_body_size below.
+    MAX_CONTENT_LENGTH=images.MAX_UPLOAD_BYTES + 2 * 1024 * 1024,
 )
+
+JSON_BODY_LIMIT = 1 * 1024 * 1024
+UPLOAD_ENDPOINTS = {"upload_photo", "upload_logo"}
+
+
+@app.before_request
+def limit_body_size():
+    """Keep the large-body allowance scoped to the upload routes.
+
+    MAX_CONTENT_LENGTH is global, so without this every JSON endpoint
+    would also accept a 40 MB body.
+    """
+    if request.endpoint in UPLOAD_ENDPOINTS:
+        return None
+    length = request.content_length
+    if length is not None and length > JSON_BODY_LIMIT:
+        return jsonify(error="Request body is too large."), 413
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -248,6 +283,10 @@ MAX_LOGO = 300
 MAX_FILENAME = 200
 MAX_PHOTOS = 80
 
+# svg is deliberately absent: logos that ship with the repo may be .svg,
+# but nothing new is accepted in that format.
+LOGO_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.(jpg|jpeg|png|webp|svg)$", re.I)
+
 
 def slugify(name):
     """Stable key used to make the seed import idempotent.
@@ -295,6 +334,17 @@ def parse_client_payload(data, partial=False):
         logo = str(logo).strip() if logo not in (None, "") else None
         if logo and len(logo) > MAX_LOGO:
             return None, "Logo path is too long."
+        # Two shapes are legitimate: a bare filename for the logos that
+        # ship with the repo, and an uploads/logos/ path for one we
+        # generated. Anything else is a traversal attempt.
+        if logo and not (
+            LOGO_FILENAME_RE.match(logo)
+            or (
+                logo.startswith(LOGO_URL_PREFIX)
+                and LOGO_FILENAME_RE.match(logo[len(LOGO_URL_PREFIX):])
+            )
+        ):
+            return None, "Invalid logo path."
         fields["logo"] = logo
 
     if "photos" in data:
@@ -343,12 +393,91 @@ def fetch_clients(conn):
     ]
 
 
+def is_managed_upload(filename):
+    """True only for a file this server generated and stores under uploads/.
+
+    The check is on the resolved path, so a crafted name cannot walk out of
+    the upload directory and reach a repo image.
+    """
+    name = str(filename)
+    if not name or "/" in name or "\\" in name or name.startswith("."):
+        return False
+    for folder in (UPLOAD_FULL, UPLOAD_THUMB):
+        candidate = (folder / name).resolve()
+        if candidate.parent == folder.resolve() and candidate.is_file():
+            return True
+    return False
+
+
+def delete_upload_files(filenames):
+    """Remove derivatives for uploads only. Repo images are never touched."""
+    for name in filenames:
+        if not is_managed_upload(name):
+            continue
+        for folder in (UPLOAD_FULL, UPLOAD_THUMB):
+            path = (folder / name).resolve()
+            if path.parent == folder.resolve() and path.is_file():
+                try:
+                    path.unlink()
+                except OSError as exc:
+                    app.logger.warning("Could not delete %s: %s", path, exc)
+
+
+def delete_logo_file(logo):
+    """Only logos we generated live under uploads/logos/."""
+    if not logo or not str(logo).startswith(LOGO_URL_PREFIX):
+        return
+    name = str(logo)[len(LOGO_URL_PREFIX):]
+    if not name or "/" in name or "\\" in name or name.startswith("."):
+        return
+    path = (UPLOAD_LOGOS / name).resolve()
+    if path.parent == UPLOAD_LOGOS.resolve() and path.is_file():
+        try:
+            path.unlink()
+        except OSError as exc:
+            app.logger.warning("Could not delete %s: %s", path, exc)
+
+
+def orphaned_uploads(conn, filenames, keep_client_id=None):
+    """Of `filenames`, those that are uploads no longer referenced anywhere."""
+    orphans = []
+    for name in filenames:
+        if not is_managed_upload(name):
+            continue
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM client_photos"
+            " WHERE filename = ? AND (? IS NULL OR client_id != ?)",
+            (name, keep_client_id, keep_client_id),
+        ).fetchone()
+        if row["n"] == 0:
+            orphans.append(name)
+    return orphans
+
+
 def replace_photos(conn, client_id, filenames):
+    """Swap a client's photo rows, cleaning up uploads that fall out.
+
+    A filename only counts as ours if it actually sits in the upload
+    directory, so the repo's own images survive any edit.
+    """
+    previous = [
+        row["filename"]
+        for row in conn.execute(
+            "SELECT filename FROM client_photos WHERE client_id = ?", (client_id,)
+        )
+    ]
     conn.execute("DELETE FROM client_photos WHERE client_id = ?", (client_id,))
     conn.executemany(
-        "INSERT INTO client_photos (client_id, filename, position) VALUES (?, ?, ?)",
-        [(client_id, name, i) for i, name in enumerate(filenames)],
+        "INSERT INTO client_photos (client_id, filename, position, uploaded)"
+        " VALUES (?, ?, ?, ?)",
+        [
+            (client_id, name, i, 1 if is_managed_upload(name) else 0)
+            for i, name in enumerate(filenames)
+        ],
     )
+    dropped = set(previous) - set(filenames)
+    if dropped:
+        delete_upload_files(orphaned_uploads(conn, dropped))
 
 
 def renumber(conn):
@@ -448,10 +577,20 @@ def update_client(client_id):
                     (fields["name"], unique_slug(conn, fields["name"], client_id), client_id),
                 )
             if "logo" in fields:
+                old_logo = conn.execute(
+                    "SELECT logo FROM clients WHERE id = ?", (client_id,)
+                ).fetchone()["logo"]
                 conn.execute(
                     "UPDATE clients SET logo = ? WHERE id = ?",
                     (fields["logo"], client_id),
                 )
+                # A replaced or cleared logo leaves its file behind otherwise.
+                if old_logo and old_logo != fields["logo"]:
+                    still_used = conn.execute(
+                        "SELECT COUNT(*) AS n FROM clients WHERE logo = ?", (old_logo,)
+                    ).fetchone()["n"]
+                    if still_used == 0:
+                        delete_logo_file(old_logo)
             if "photos" in fields:
                 replace_photos(conn, client_id, fields["photos"])
 
@@ -490,14 +629,74 @@ def delete_client(client_id):
     require_csrf()
     conn = get_db()
     try:
+        row = conn.execute(
+            "SELECT logo FROM clients WHERE id = ?", (client_id,)
+        ).fetchone()
+        if row is None:
+            return jsonify(error="Client not found."), 404
+        photos = [
+            r["filename"]
+            for r in conn.execute(
+                "SELECT filename FROM client_photos WHERE client_id = ?", (client_id,)
+            )
+        ]
+
         with conn:
-            cur = conn.execute("DELETE FROM clients WHERE id = ?", (client_id,))
-            if cur.rowcount == 0:
-                return jsonify(error="Client not found."), 404
+            conn.execute("DELETE FROM clients WHERE id = ?", (client_id,))
             renumber(conn)
+            # After the rows are gone, so the "still referenced?" check sees
+            # the post-delete state. Repo images are filtered out by
+            # is_managed_upload and survive untouched.
+            orphans = orphaned_uploads(conn, photos)
+            logo_in_use = conn.execute(
+                "SELECT COUNT(*) AS n FROM clients WHERE logo = ?", (row["logo"],)
+            ).fetchone()["n"] if row["logo"] else 1
+
+        delete_upload_files(orphans)
+        if row["logo"] and logo_in_use == 0:
+            delete_logo_file(row["logo"])
         return jsonify(deleted=client_id)
     finally:
         conn.close()
+
+
+# --------------------------------------------------------------------------- #
+# Uploads
+# --------------------------------------------------------------------------- #
+@app.post("/api/uploads/photo")
+@login_required
+def upload_photo():
+    require_csrf()
+    upload = request.files.get("file")
+    if upload is None:
+        return jsonify(error="No file was sent."), 400
+    try:
+        data = images.read_upload(upload.stream)
+        filename = images.process_photo(data, UPLOAD_FULL, UPLOAD_THUMB)
+    except images.UploadError as exc:
+        return jsonify(error=str(exc)), 400
+    except Exception:
+        app.logger.exception("Photo upload failed")
+        return jsonify(error="That image could not be processed."), 500
+    return jsonify(filename=filename), 201
+
+
+@app.post("/api/uploads/logo")
+@login_required
+def upload_logo():
+    require_csrf()
+    upload = request.files.get("file")
+    if upload is None:
+        return jsonify(error="No file was sent."), 400
+    try:
+        data = images.read_upload(upload.stream)
+        filename = images.process_logo(data, UPLOAD_LOGOS)
+    except images.UploadError as exc:
+        return jsonify(error=str(exc)), 400
+    except Exception:
+        app.logger.exception("Logo upload failed")
+        return jsonify(error="That image could not be processed."), 500
+    return jsonify(logo=LOGO_URL_PREFIX + filename), 201
 
 
 @app.post("/api/clients/reorder")
@@ -589,7 +788,11 @@ def init_db(conn):
             client_id INTEGER NOT NULL
                 REFERENCES clients(id) ON DELETE CASCADE,
             filename TEXT NOT NULL,
-            position INTEGER NOT NULL
+            position INTEGER NOT NULL,
+            -- 1 = we generated this file and own it, so deleting the row
+            -- may delete the file. 0 = an image that ships with the repo;
+            -- its file is never touched.
+            uploaded INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE INDEX IF NOT EXISTS idx_clients_position
@@ -602,6 +805,14 @@ def init_db(conn):
     columns = {row[1] for row in conn.execute("PRAGMA table_info(clients)")}
     if "seed_key" not in columns:
         conn.execute("ALTER TABLE clients ADD COLUMN seed_key TEXT")
+
+    photo_columns = {row[1] for row in conn.execute("PRAGMA table_info(client_photos)")}
+    if "uploaded" not in photo_columns:
+        # Existing rows all predate uploads, so the 0 default is correct:
+        # they point at repo images that must never be deleted.
+        conn.execute(
+            "ALTER TABLE client_photos ADD COLUMN uploaded INTEGER NOT NULL DEFAULT 0"
+        )
 
     # Partial index: many dashboard-created clients hold NULL, but no two
     # rows may claim the same clients.js entry.
@@ -725,6 +936,36 @@ ALLOWED_SUFFIXES = {
     ".woff", ".woff2", ".ttf",
 }
 BLOCKED_TOP_LEVEL = {"server", "node_modules"}
+
+
+SAFE_ASSET = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.(jpg|jpeg|png|webp)$", re.I)
+
+
+@app.get("/optimized/<any(thumb, full):kind>/<filename>")
+def optimized_asset(kind, filename):
+    """Repo images first, uploaded derivatives second.
+
+    Sharing one URL space is what lets clients.js treat an uploaded photo
+    and one that shipped with the site identically.
+    """
+    if not SAFE_ASSET.match(filename):
+        abort(404)
+    repo = SITE_DIR / "optimized" / kind
+    if (repo / filename).is_file():
+        return send_from_directory(repo, filename)
+    uploads = UPLOAD_FULL if kind == "full" else UPLOAD_THUMB
+    if (uploads / filename).is_file():
+        return send_from_directory(uploads, filename)
+    abort(404)
+
+
+@app.get("/uploads/logos/<filename>")
+def uploaded_logo(filename):
+    if not SAFE_ASSET.match(filename):
+        abort(404)
+    if not (UPLOAD_LOGOS / filename).is_file():
+        abort(404)
+    return send_from_directory(UPLOAD_LOGOS, filename)
 
 
 @app.get("/")

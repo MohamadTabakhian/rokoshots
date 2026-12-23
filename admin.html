@@ -126,10 +126,10 @@
                 <span class="adm-logo-placeholder">No logo</span>
               </div>
               <div class="adm-logo-actions">
-                <span class="adm-file-btn is-disabled" aria-disabled="true">Choose file</span>
-                <input type="file" id="admLogoInput" accept="image/*" hidden disabled>
+                <label class="adm-file-btn" for="admLogoInput">Choose file</label>
+                <input type="file" id="admLogoInput" accept="image/jpeg,image/png,image/webp" hidden>
                 <button type="button" class="adm-text-btn adm-danger-text" id="admLogoRemove" hidden>Remove</button>
-                <span class="adm-hint">Uploading a new logo needs the upload endpoint — not built yet. Existing logos can be removed.</span>
+                <span class="adm-hint">PNG or WebP with a transparent background works best. JPEG also accepted; SVG is not.</span>
               </div>
             </div>
           </div>
@@ -140,11 +140,23 @@
               Photos <span class="adm-count-chip" id="admPhotoChip">0</span>
             </label>
 
-            <div class="adm-dropzone is-disabled" id="admDropzone" aria-disabled="true">
+            <div class="adm-dropzone" id="admDropzone" tabindex="0" role="button"
+                 aria-label="Add photos — drag files here or press Enter to browse">
               <div class="adm-dropzone-mark">&#8679;</div>
-              <p class="adm-dropzone-main">Photo uploads coming next</p>
-              <p class="adm-dropzone-sub">The roster is live, but new files still need the upload endpoint.</p>
+              <p class="adm-dropzone-main">Drag photos here</p>
+              <p class="adm-dropzone-sub">or <span class="adm-dropzone-link">browse your files</span> — JPEG, PNG or WebP, up to 40&nbsp;MB each</p>
+              <input type="file" id="admPhotoInput" accept="image/jpeg,image/png,image/webp" multiple hidden>
             </div>
+
+            <div class="adm-upload-progress" id="admUploadProgress" hidden>
+              <div class="adm-upload-head">
+                <span class="adm-upload-name" id="admUploadName"></span>
+                <span class="adm-upload-count" id="admUploadCount"></span>
+              </div>
+              <div class="adm-upload-track"><span class="adm-upload-fill" id="admUploadFill"></span></div>
+            </div>
+
+            <ul class="adm-upload-errors" id="admUploadErrors" hidden></ul>
 
             <p class="adm-hint adm-photos-hint">Drag thumbnails to reorder, or remove one with &times;. The first photo leads the row on the public page. Press Save to apply.</p>
             <ul class="adm-thumbs" id="admThumbs"></ul>

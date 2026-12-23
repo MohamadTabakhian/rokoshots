@@ -402,6 +402,8 @@
   function openEditor() {
     editorIdle.hidden = true;
     editorForm.hidden = false;
+    clearUploadErrors();   // stale messages from the previous client
+    hideProgress();
     nameInput.value = draft.name;
     renderLogo();
     renderThumbs();
@@ -461,9 +463,181 @@
     setDirty(true);
   });
 
-  /* Logo uploads ride on the same endpoint as photo uploads, which is not
-     built yet — the picker stays disabled rather than pretending to work. */
-  if (logoInput) logoInput.disabled = true;
+  logoInput.addEventListener('change', function () {
+    var file = logoInput.files && logoInput.files[0];
+    logoInput.value = '';
+    if (!file || !draft) return;
+
+    var problem = preflight(file);
+    if (problem) { showUploadErrors([{ name: file.name, error: problem }]); return; }
+
+    clearUploadErrors();
+    showProgress(file.name, 1, 1, 0);
+    uploadFile('/api/uploads/logo', file, function (fraction) {
+      showProgress(file.name, 1, 1, fraction);
+    }).then(function (data) {
+      draft.logo = data.logo;
+      renderLogo();
+      setDirty(true);
+      showToast('Logo uploaded');
+    }).catch(function (err) {
+      if (err.status === 401) { showToast('Session expired — sign in again'); lock(); return; }
+      showUploadErrors([{ name: file.name, error: err.error }]);
+    }).then(hideProgress);
+  });
+
+  /* ------------------------------------------------------------------ *
+   * Uploading
+   *
+   * One file per request, awaited in turn. Sending them in parallel would
+   * have the server decoding several 30 MP images at once, which is what
+   * actually exhausts memory on a small VPS.
+   * ------------------------------------------------------------------ */
+  var MAX_UPLOAD_BYTES = 40 * 1024 * 1024;
+  var ACCEPTED_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+
+  var uploadProgress = $('admUploadProgress');
+  var uploadName = $('admUploadName');
+  var uploadCount = $('admUploadCount');
+  var uploadFill = $('admUploadFill');
+  var uploadErrors = $('admUploadErrors');
+
+  /* Catch the obvious rejects before spending a 40 MB round trip on them.
+     The server re-checks everything regardless — this is only for speed. */
+  function preflight(file) {
+    if (file.size === 0) return 'The file is empty.';
+    if (file.size > MAX_UPLOAD_BYTES) {
+      return 'Larger than 40 MB (' + (file.size / 1048576).toFixed(1) + ' MB).';
+    }
+    if (/\.svgz?$/i.test(file.name) || file.type === 'image/svg+xml') {
+      return 'SVG files are not accepted. Use a PNG or WebP instead.';
+    }
+    if (file.type && ACCEPTED_TYPES.indexOf(file.type) === -1) {
+      return 'Unsupported file type. Use JPEG, PNG or WebP.';
+    }
+    return null;
+  }
+
+  function uploadFile(path, file, onProgress) {
+    return new Promise(function (resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      xhr.open('POST', path, true);
+      xhr.withCredentials = true;
+      if (csrfToken) xhr.setRequestHeader('X-CSRF-Token', csrfToken);
+
+      xhr.upload.addEventListener('progress', function (e) {
+        if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total);
+      });
+      xhr.addEventListener('load', function () {
+        var data = {};
+        try { data = JSON.parse(xhr.responseText || '{}'); } catch (err) { /* non-JSON */ }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          if (data.csrfToken) csrfToken = data.csrfToken;
+          resolve(data);
+        } else {
+          reject({
+            status: xhr.status,
+            error: data.error || (xhr.status === 413
+              ? 'File is too large for the server.'
+              : 'Upload failed (' + xhr.status + ').')
+          });
+        }
+      });
+      xhr.addEventListener('error', function () {
+        reject({ status: 0, error: 'Network error during upload.' });
+      });
+      xhr.addEventListener('abort', function () {
+        reject({ status: 0, error: 'Upload cancelled.' });
+      });
+      var form = new FormData();
+      form.append('file', file, file.name);
+      xhr.send(form);
+    });
+  }
+
+  function showProgress(name, index, total, fraction) {
+    uploadProgress.hidden = false;
+    uploadName.textContent = name;
+    uploadCount.textContent = total > 1 ? index + ' of ' + total : '';
+    uploadFill.style.width = Math.round((fraction || 0) * 100) + '%';
+  }
+
+  function hideProgress() {
+    uploadProgress.hidden = true;
+    uploadFill.style.width = '0%';
+  }
+
+  function clearUploadErrors() {
+    uploadErrors.innerHTML = '';
+    uploadErrors.hidden = true;
+  }
+
+  function showUploadErrors(list) {
+    if (!list.length) { clearUploadErrors(); return; }
+    uploadErrors.innerHTML = list.map(function (item) {
+      return '<li><strong>' + esc(item.name) + '</strong> ' + esc(item.error) + '</li>';
+    }).join('');
+    uploadErrors.hidden = false;
+  }
+
+  var uploading = false;
+
+  function addFiles(fileList) {
+    if (uploading || !draft) return;
+    var files = Array.prototype.slice.call(fileList);
+    if (!files.length) return;
+
+    var failures = [];
+    var queue = [];
+    files.forEach(function (file) {
+      var problem = preflight(file);
+      if (problem) failures.push({ name: file.name, error: problem });
+      else queue.push(file);
+    });
+
+    if (!queue.length) { showUploadErrors(failures); return; }
+
+    uploading = true;
+    clearUploadErrors();
+    dropzone.classList.add('is-busy');
+    var added = 0;
+
+    // Sequential chain rather than Promise.all — see the note above.
+    var chain = Promise.resolve();
+    queue.forEach(function (file, i) {
+      chain = chain.then(function () {
+        if (!draft) return;                       // editor closed mid-run
+        showProgress(file.name, i + 1, queue.length, 0);
+        return uploadFile('/api/uploads/photo', file, function (fraction) {
+          showProgress(file.name, i + 1, queue.length, fraction);
+        }).then(function (data) {
+          if (!draft) return;
+          draft.photos.push(data.filename);
+          renderThumbs();
+          setDirty(true);
+          added++;
+        }).catch(function (err) {
+          if (err.status === 401) {
+            failures.push({ name: file.name, error: 'Session expired.' });
+            throw err;                            // stop the rest of the queue
+          }
+          failures.push({ name: file.name, error: err.error });
+        });
+      });
+    });
+
+    chain.catch(function (err) {
+      if (err && err.status === 401) { showToast('Session expired — sign in again'); lock(); }
+    }).then(function () {
+      uploading = false;
+      dropzone.classList.remove('is-busy');
+      hideProgress();
+      showUploadErrors(failures);
+      if (added) {
+        showToast(added === 1 ? 'Photo added — press Save' : added + ' photos added — press Save');
+      }
+    });
+  }
 
   /* ---------- photos ---------- */
   function renderThumbs() {
@@ -537,16 +711,40 @@
     renderThumbs();
   });
 
-  /* The dropzone is inert until the upload endpoint exists. Swallow drops
-     so the browser does not navigate away to the dropped image. */
-  ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(function (type) {
-    dropzone.addEventListener(type, function (e) { e.preventDefault(); });
-  });
+  var photoInput = $('admPhotoInput');
+
   dropzone.addEventListener('click', function () {
-    showToast('Photo uploads are not connected yet');
+    if (!uploading) photoInput.click();
   });
+  dropzone.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); dropzone.click(); }
+  });
+  photoInput.addEventListener('change', function () {
+    if (photoInput.files.length) addFiles(photoInput.files);
+    photoInput.value = '';
+  });
+
+  ['dragenter', 'dragover'].forEach(function (type) {
+    dropzone.addEventListener(type, function (e) {
+      e.preventDefault();
+      if (!uploading) dropzone.classList.add('is-over');
+    });
+  });
+  ['dragleave', 'drop'].forEach(function (type) {
+    dropzone.addEventListener(type, function (e) {
+      e.preventDefault();
+      dropzone.classList.remove('is-over');
+    });
+  });
+  dropzone.addEventListener('drop', function (e) {
+    if (e.dataTransfer && e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
+  });
+
+  // Otherwise the browser navigates away to show a file dropped off-target.
   window.addEventListener('dragover', function (e) { e.preventDefault(); });
-  window.addEventListener('drop', function (e) { e.preventDefault(); });
+  window.addEventListener('drop', function (e) {
+    if (!e.target.closest('.adm-dropzone')) e.preventDefault();
+  });
 
   /* ---------- save / cancel / delete ---------- */
   var saveBtn = editorForm.querySelector('button[type="submit"]');
