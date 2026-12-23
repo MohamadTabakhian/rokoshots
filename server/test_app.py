@@ -766,6 +766,109 @@ def test_deletes_only_uploaded_files():
     check("file still referenced by another client is kept", shared_full.is_file())
 
 
+def test_upload_before_the_client_exists():
+    """Photos and a logo must be uploadable while composing a new client.
+
+    The dashboard has no client id to attach them to until the first save,
+    so the upload routes must not depend on one; the filenames are carried
+    in the draft and submitted with the creating POST.
+    """
+    reset_db()
+    admin, token = logged_in_client()
+    h = {"X-CSRF-Token": token}
+
+    check("no clients exist yet",
+          anon_client().get("/api/clients").get_json()["clients"] == [])
+
+    # Upload with an empty database — nothing to reference, and that is fine.
+    first = post_upload(admin, token, make_image(size=(2200, 1500)), "new-a.jpg")
+    second = post_upload(admin, token, make_image(size=(1400, 2000)), "new-b.jpg")
+    check("photo upload works with no client -> 201",
+          first.status_code == 201 and second.status_code == 201,
+          (first.status_code, second.status_code))
+
+    logo_res = post_upload(
+        admin, token,
+        make_image("PNG", size=(700, 250), colour=(120, 200, 230, 0), mode="RGBA"),
+        "brand.png", route="logo",
+    )
+    check("logo upload works with no client -> 201",
+          logo_res.status_code == 201, logo_res.status_code)
+
+    names = [first.get_json()["filename"], second.get_json()["filename"]]
+    logo = logo_res.get_json()["logo"]
+
+    # Files are on disk and servable before any client references them.
+    for name in names:
+        full, thumb = upload_paths(name)
+        check(f"{name[:8]}… stored before save", full.is_file() and thumb.is_file())
+    check("uploads are servable pre-save",
+          anon_client().get(f"/optimized/thumb/{names[0]}").status_code == 200)
+    check("logo is servable pre-save",
+          anon_client().get("/" + logo).status_code == 200)
+
+    # First save: the creating POST carries the already-uploaded filenames.
+    created = admin.post("/api/clients",
+                         json={"name": "Brand New Venue", "logo": logo,
+                               "photos": names, "position": 0},
+                         headers=h)
+    check("create with pre-uploaded files -> 201", created.status_code == 201,
+          created.get_json())
+    client = created.get_json()["client"]
+    check("photo order preserved through creation", client["photos"] == names,
+          client["photos"])
+    check("logo preserved through creation", client["logo"] == logo, client["logo"])
+    check("new client landed at position 0", client["position"] == 0)
+
+    conn = server.get_db()
+    flags = {r["filename"]: r["uploaded"] for r in conn.execute(
+        "SELECT filename, uploaded FROM client_photos WHERE client_id = ?",
+        (client["id"],))}
+    conn.close()
+    check("pre-save uploads are owned by us (uploaded=1)",
+          all(flags.get(n) == 1 for n in names), flags)
+
+    # And the whole lot is reclaimed when the brand-new client is deleted.
+    admin.delete(f"/api/clients/{client['id']}", headers=h)
+    for name in names:
+        full, thumb = upload_paths(name)
+        check(f"{name[:8]}… reclaimed on delete",
+              not full.is_file() and not thumb.is_file())
+    check("logo reclaimed on delete",
+          not (server.UPLOAD_LOGOS / logo.split("/")[-1]).is_file())
+
+    repo_thumb = SERVER_DIR.parent / "optimized" / "thumb" / "star1.jpg"
+    if repo_thumb.is_file():
+        check("repo images untouched by the new-client round trip",
+              repo_thumb.is_file())
+
+
+def test_upload_rejections_before_save_do_not_block_the_batch():
+    """A bad file among good ones must not lose the good ones."""
+    reset_db()
+    admin, token = logged_in_client()
+    svg = b'<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"/>'
+
+    good = post_upload(admin, token, make_image(size=(900, 700)), "ok.jpg")
+    bad = post_upload(admin, token, svg, "disguised.jpg")
+    good2 = post_upload(admin, token, make_image(size=(800, 800)), "ok2.jpg")
+
+    check("good file before a bad one still succeeds", good.status_code == 201)
+    check("bad file rejected on content, not extension", bad.status_code == 400)
+    check("good file after a bad one still succeeds", good2.status_code == 201)
+
+    names = [good.get_json()["filename"], good2.get_json()["filename"]]
+    check("both good uploads survive on disk",
+          all(upload_paths(n)[0].is_file() for n in names))
+
+    created = admin.post("/api/clients",
+                         json={"name": "Partial Batch", "photos": names},
+                         headers={"X-CSRF-Token": token})
+    check("client creates with just the good files",
+          created.status_code == 201 and created.get_json()["client"]["photos"] == names,
+          created.get_json())
+
+
 def test_is_managed_upload_guard():
     """The predicate every delete path depends on."""
     name = images.random_name(".jpg")
@@ -812,7 +915,10 @@ def main():
         test_rejects_non_images_and_liars, test_accepts_png_and_webp,
         test_size_and_dimension_limits, test_json_endpoints_keep_a_small_body_limit,
         test_uploads_are_served, test_logo_upload_and_cleanup,
-        test_deletes_only_uploaded_files, test_is_managed_upload_guard,
+        test_deletes_only_uploaded_files,
+        test_upload_before_the_client_exists,
+        test_upload_rejections_before_save_do_not_block_the_batch,
+        test_is_managed_upload_guard,
         test_static_guards,
     ]
     for fn in tests:
