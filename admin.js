@@ -9,7 +9,6 @@
   'use strict';
 
   var STORAGE_KEY = 'rokoshots.admin.clients.v1';
-  var SESSION_KEY = 'rokoshots.admin.session';
 
   /* ------------------------------------------------------------------ *
    * Seed data — mirrors the hardcoded roster in clients.js so the
@@ -156,6 +155,39 @@
   }
 
   /* ------------------------------------------------------------------ *
+   * API helper
+   *
+   * The session lives in an HttpOnly cookie, so there is no token for this
+   * script to hold — the browser attaches it and JS cannot read it. What we
+   * do track is the CSRF token, which every state-changing call echoes back
+   * in a header.
+   * ------------------------------------------------------------------ */
+  var csrfToken = null;
+
+  function api(path, method, body) {
+    var headers = { 'Accept': 'application/json' };
+    if (body) headers['Content-Type'] = 'application/json';
+    if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+
+    return fetch(path, {
+      method: method || 'GET',
+      credentials: 'same-origin',
+      headers: headers,
+      body: body ? JSON.stringify(body) : undefined
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (data.csrfToken) csrfToken = data.csrfToken;
+        return { ok: res.ok, status: res.status, data: data };
+      });
+    });
+  }
+
+  function setLoginNote(message, isError) {
+    loginNote.textContent = message || '';
+    loginNote.classList.toggle('error', !!isError);
+  }
+
+  /* ------------------------------------------------------------------ *
    * Login gate
    * ------------------------------------------------------------------ */
   function unlock(skipAnimation) {
@@ -168,28 +200,64 @@
     }
   }
 
+  function lock() {
+    gate.hidden = false;
+    gate.classList.remove('is-open');
+    shell.hidden = true;
+    $('admPassword').value = '';
+  }
+
+  var loginBtn = loginForm.querySelector('button[type="submit"]');
+
   loginForm.addEventListener('submit', function (e) {
     e.preventDefault();
     var email = $('admEmail').value.trim();
     var password = $('admPassword').value;
 
-    // Placeholder check only — this is a design preview, not a security
-    // boundary. Swap for a real session endpoint when the backend is ready.
     if (!email || !password) {
-      loginNote.textContent = 'Enter an email and a password to continue.';
-      loginNote.classList.add('error');
+      setLoginNote('Enter an email and a password to continue.', true);
       return;
     }
-    loginNote.textContent = '';
-    loginNote.classList.remove('error');
-    try { sessionStorage.setItem(SESSION_KEY, '1'); } catch (err) { /* private mode */ }
-    unlock(false);
-    showToast('Signed in');
+
+    loginBtn.disabled = true;
+    setLoginNote('Signing in…', false);
+
+    api('/api/login', 'POST', { email: email, password: password })
+      .then(function (res) {
+        if (res.ok && res.data.authenticated) {
+          setLoginNote('', false);
+          $('admPassword').value = '';
+          unlock(false);
+          showToast('Signed in');
+          return;
+        }
+        if (res.status === 429) {
+          var mins = Math.ceil((res.data.retryAfter || 900) / 60);
+          setLoginNote('Too many failed attempts. Try again in ' + mins + ' minute(s).', true);
+        } else if (res.status === 503) {
+          setLoginNote(res.data.error || 'Admin login is not configured yet.', true);
+        } else if (res.status === 403) {
+          setLoginNote('Session expired. Reload the page and try again.', true);
+        } else {
+          var note = res.data.error || 'Sign in failed.';
+          if (typeof res.data.attemptsRemaining === 'number') {
+            note += ' ' + res.data.attemptsRemaining + ' attempt(s) left.';
+          }
+          setLoginNote(note, true);
+        }
+      })
+      .catch(function () {
+        setLoginNote('Cannot reach the server. Is it running on this address?', true);
+      })
+      .then(function () { loginBtn.disabled = false; });
   });
 
   $('admLogout').addEventListener('click', function () {
-    try { sessionStorage.removeItem(SESSION_KEY); } catch (err) { /* ignore */ }
-    location.reload();
+    api('/api/logout', 'POST').then(function () {
+      location.reload();
+    }).catch(function () {
+      location.reload();
+    });
   });
 
   /* ------------------------------------------------------------------ *
@@ -759,7 +827,24 @@
   clients = load();
   renderList();
 
-  var hasSession = false;
-  try { hasSession = sessionStorage.getItem(SESSION_KEY) === '1'; } catch (err) { /* ignore */ }
-  if (hasSession) unlock(true);
+  // Ask the server who we are. This also seeds the CSRF token that the
+  // login POST has to echo back, so it must finish before a sign-in works.
+  api('/api/session')
+    .then(function (res) {
+      if (res.data.authenticated) {
+        unlock(true);
+      } else {
+        lock();
+        if (res.data.configured === false) {
+          setLoginNote('No admin password is set on the server yet.', true);
+        }
+      }
+    })
+    .catch(function () {
+      lock();
+      setLoginNote(
+        'Cannot reach the server. Start it with: server/venv/bin/python server/app.py --dev',
+        true
+      );
+    });
 })();
