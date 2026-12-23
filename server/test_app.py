@@ -143,6 +143,40 @@ def test_list_is_public():
     check("anonymous sees the client", names_of(anon_client()) == ["Public Co"])
 
 
+def test_public_payload_shape():
+    """The contract clients.js renders from."""
+    reset_db()
+    admin, token = logged_in_client()
+    h = {"X-CSRF-Token": token}
+    admin.post("/api/clients",
+               json={"name": "With Everything", "logo": "l.svg",
+                     "photos": ["p1.jpg", "p2.jpg"]}, headers=h)
+    # No logo, no photos — the row still has to render on the public page.
+    admin.post("/api/clients", json={"name": "Bare Minimum"}, headers=h)
+
+    rows = anon_client().get("/api/clients").get_json()["clients"]
+    full, bare = rows[0], rows[1]
+
+    for key in ("id", "name", "slug", "logo", "position", "photos"):
+        check(f"payload exposes '{key}'", key in full, sorted(full))
+
+    check("photos is a list of plain filenames",
+          full["photos"] == ["p1.jpg", "p2.jpg"], full["photos"])
+    check("photoless client gets an empty list",
+          bare["photos"] == [], bare["photos"])
+    check("logoless client gets null, not ''",
+          bare["logo"] is None, repr(bare["logo"]))
+    check("positions are 0-based and ordered",
+          [r["position"] for r in rows] == [0, 1], [r["position"] for r in rows])
+
+    # Hostile text must survive the round trip untouched; escaping is the
+    # page's job, and it can only do it if the API does not mangle this.
+    nasty = 'Quote"And<img src=x onerror=alert(1)>'
+    admin.post("/api/clients", json={"name": nasty}, headers=h)
+    stored = [c["name"] for c in anon_client().get("/api/clients").get_json()["clients"]]
+    check("markup in a name is stored verbatim", nasty in stored, stored[-1])
+
+
 # ===================================================================== #
 # Clients — writes are guarded
 # ===================================================================== #
@@ -417,7 +451,8 @@ def test_static_guards():
 def main():
     tests = [
         test_auth, test_rate_limit,
-        test_list_is_public, test_writes_require_login, test_writes_require_csrf,
+        test_list_is_public, test_public_payload_shape,
+        test_writes_require_login, test_writes_require_csrf,
         test_create_and_validation, test_update, test_delete, test_ordering,
         test_import_is_idempotent, test_import_update_flag,
         test_static_guards,

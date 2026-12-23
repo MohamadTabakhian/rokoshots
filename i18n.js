@@ -43,6 +43,11 @@ const translations = {
     ariaPrevPage: 'Previous page',
     ariaNextPage: 'Next page',
     clCloseBtn: '[ X ] Close',
+    clientsLoading: 'Loading clients…',
+    clientsEmpty: 'No clients to show just yet.',
+    clientsError: 'We could not load the clients right now.',
+    clientsRetry: 'Try Again',
+    clientsNoPhotos: 'Photos coming soon',
 
     titleBooking: 'Book a Shoot — RokoShots',
     bookingPageHeading: 'Book a Shoot',
@@ -150,6 +155,11 @@ const translations = {
     ariaPrevPage: 'Előző oldal',
     ariaNextPage: 'Következő oldal',
     clCloseBtn: '[ X ] Bezárás',
+    clientsLoading: 'Ügyfelek betöltése…',
+    clientsEmpty: 'Még nincs megjeleníthető ügyfél.',
+    clientsError: 'Az ügyfelek betöltése most nem sikerült.',
+    clientsRetry: 'Újrapróbálkozás',
+    clientsNoPhotos: 'A fotók hamarosan érkeznek',
 
     titleBooking: 'Foglalj fotózást — RokoShots',
     bookingPageHeading: 'Foglalj fotózást',

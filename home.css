@@ -638,6 +638,39 @@ a.rk-pill:hover{ color:var(--pill-text); }
 .client-photos::-webkit-scrollbar{ display:none; }
 .client-photos{ -ms-overflow-style:none; scrollbar-width:none; }
 
+/* A client whose photos have not been added yet still keeps its row height,
+   so the roster does not collapse around it. */
+.client-photos.is-empty{
+  align-items:center; justify-content:flex-start;
+  border:1px dashed var(--line);
+}
+.client-photos-note{
+  font-family:'Inter', sans-serif; font-size:12px; font-weight:600;
+  letter-spacing:.12em; text-transform:uppercase; color:var(--muted);
+  padding:0 24px;
+}
+
+/* Loading / empty / error states for the roster */
+.clients-status{
+  display:flex; flex-direction:column; align-items:center; justify-content:center;
+  gap:18px; text-align:center;
+  min-height:clamp(240px, 32vh, 380px);
+  padding:40px 24px;
+}
+.clients-status-text{
+  font-family:'Playfair Display', serif; font-weight:500;
+  font-size:clamp(18px, 2.2vw, 24px); color:var(--cream-dim);
+}
+.clients-status-spinner{
+  width:26px; height:26px; border-radius:50%;
+  border:1px solid var(--line); border-top-color:var(--cream);
+  animation:clientsSpin .9s linear infinite;
+}
+@keyframes clientsSpin{ to{ transform:rotate(360deg); } }
+@media (prefers-reduced-motion:reduce){
+  .clients-status-spinner{ animation-duration:2.4s; }
+}
+
 .cp-photo{
   border:none; padding:0; margin:0; background:none; cursor:pointer;
   overflow:hidden; display:block; height:100%; flex-shrink:0; aspect-ratio:1/1;
