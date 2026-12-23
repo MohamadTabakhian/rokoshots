@@ -1,5 +1,9 @@
 server/.env
-server/bookings.db
+# The clients table shares bookings.db; the glob also covers the -wal/-journal
+# sidecars SQLite can leave next to it.
+server/*.db
+server/*.db-journal
+server/*.db-wal
 server/__pycache__/
 server/venv/
 *.pyc

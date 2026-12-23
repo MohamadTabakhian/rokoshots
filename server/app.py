@@ -1,10 +1,12 @@
 import hmac
 import os
+import re
 import secrets
 import smtplib
 import sqlite3
 import sys
 import time
+import unicodedata
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -16,7 +18,6 @@ from werkzeug.security import check_password_hash
 
 BASE_DIR = Path(__file__).parent      # server/
 SITE_DIR = BASE_DIR.parent            # project root — the static site
-DB_PATH = BASE_DIR / "bookings.db"
 ENV_PATH = BASE_DIR / ".env"
 
 
@@ -38,6 +39,11 @@ def load_env(path):
 
 
 load_env(ENV_PATH)
+
+# The clients tables live alongside bookings in the same SQLite file. The
+# name is historical — renaming it would strand the bookings already there.
+# ROKOSHOTS_DB overrides it; the test suite points it at a temp file.
+DB_PATH = Path(os.environ.get("ROKOSHOTS_DB") or BASE_DIR / "bookings.db")
 
 # --dev relaxes exactly one thing: the Secure flag on the session cookie,
 # which a browser will not return over plain http://localhost.
@@ -228,11 +234,309 @@ def logout():
 @app.get("/api/admin/ping")
 @login_required
 def admin_ping():
-    """Placeholder so the session check has something to protect.
-
-    The real /api/clients routes replace this once the database lands.
-    """
     return jsonify(ok=True, email=session.get("email"))
+
+
+# --------------------------------------------------------------------------- #
+# Clients
+#
+# Listing is public so the site can render the Clients page from it. Every
+# write needs both a session and a matching CSRF token.
+# --------------------------------------------------------------------------- #
+MAX_NAME = 120
+MAX_LOGO = 300
+MAX_FILENAME = 200
+MAX_PHOTOS = 80
+
+
+def slugify(name):
+    """Stable key used to make the seed import idempotent.
+
+    Accents are folded and apostrophes dropped outright so that
+    "Simon's burger" and "Simon's burger" land on the same slug rather
+    than differing by one curly quote.
+    """
+    folded = unicodedata.normalize("NFKD", str(name))
+    folded = "".join(ch for ch in folded if not unicodedata.combining(ch))
+    folded = folded.replace("'", "").replace("’", "")
+    slug = re.sub(r"[^a-z0-9]+", "-", folded.lower()).strip("-")
+    return slug or "client"
+
+
+def unique_slug(conn, name, exclude_id=None):
+    base = slugify(name)
+    candidate = base
+    n = 2
+    while True:
+        row = conn.execute(
+            "SELECT id FROM clients WHERE slug = ? AND id IS NOT ?",
+            (candidate, exclude_id),
+        ).fetchone()
+        if row is None:
+            return candidate
+        candidate = f"{base}-{n}"
+        n += 1
+
+
+def parse_client_payload(data, partial=False):
+    """Validate an incoming client body. Returns (fields, error)."""
+    fields = {}
+
+    if "name" in data or not partial:
+        name = str(data.get("name", "")).strip()
+        if not name:
+            return None, "Name is required."
+        if len(name) > MAX_NAME:
+            return None, f"Name must be {MAX_NAME} characters or fewer."
+        fields["name"] = name
+
+    if "logo" in data:
+        logo = data.get("logo")
+        logo = str(logo).strip() if logo not in (None, "") else None
+        if logo and len(logo) > MAX_LOGO:
+            return None, "Logo path is too long."
+        fields["logo"] = logo
+
+    if "photos" in data:
+        raw = data.get("photos") or []
+        if not isinstance(raw, list):
+            return None, "Photos must be a list."
+        if len(raw) > MAX_PHOTOS:
+            return None, f"A client can have at most {MAX_PHOTOS} photos."
+        photos = []
+        for item in raw:
+            # Accept both "file.jpg" and {"file": "file.jpg"}.
+            filename = item.get("file") if isinstance(item, dict) else item
+            filename = str(filename or "").strip()
+            if not filename:
+                return None, "Every photo needs a filename."
+            if len(filename) > MAX_FILENAME:
+                return None, "Photo filename is too long."
+            if "/" in filename or "\\" in filename or filename.startswith("."):
+                return None, f"Invalid photo filename: {filename}"
+            photos.append(filename)
+        fields["photos"] = photos
+
+    return fields, None
+
+
+def fetch_clients(conn):
+    rows = conn.execute(
+        "SELECT * FROM clients ORDER BY position ASC, id ASC"
+    ).fetchall()
+    photos = defaultdict(list)
+    for photo in conn.execute(
+        "SELECT client_id, filename FROM client_photos "
+        "ORDER BY client_id ASC, position ASC, id ASC"
+    ):
+        photos[photo["client_id"]].append(photo["filename"])
+    return [
+        {
+            "id": row["id"],
+            "name": row["name"],
+            "slug": row["slug"],
+            "logo": row["logo"],
+            "position": index,
+            "photos": photos[row["id"]],
+        }
+        for index, row in enumerate(rows)
+    ]
+
+
+def replace_photos(conn, client_id, filenames):
+    conn.execute("DELETE FROM client_photos WHERE client_id = ?", (client_id,))
+    conn.executemany(
+        "INSERT INTO client_photos (client_id, filename, position) VALUES (?, ?, ?)",
+        [(client_id, name, i) for i, name in enumerate(filenames)],
+    )
+
+
+def renumber(conn):
+    """Collapse positions back to a contiguous 0..n-1 run."""
+    rows = conn.execute(
+        "SELECT id FROM clients ORDER BY position ASC, id ASC"
+    ).fetchall()
+    conn.executemany(
+        "UPDATE clients SET position = ? WHERE id = ?",
+        [(i, row["id"]) for i, row in enumerate(rows)],
+    )
+
+
+@app.get("/api/clients")
+def list_clients():
+    conn = get_db()
+    try:
+        return jsonify(clients=fetch_clients(conn))
+    finally:
+        conn.close()
+
+
+@app.post("/api/clients")
+@login_required
+def create_client():
+    require_csrf()
+    data = request.get_json(silent=True) or {}
+    fields, error = parse_client_payload(data)
+    if error:
+        return jsonify(error=error), 400
+
+    conn = get_db()
+    try:
+        with conn:
+            total = conn.execute("SELECT COUNT(*) AS n FROM clients").fetchone()["n"]
+            position = data.get("position")
+            try:
+                position = int(position)
+            except (TypeError, ValueError):
+                position = total
+            position = max(0, min(position, total))
+
+            # Open a gap at the requested slot.
+            conn.execute(
+                "UPDATE clients SET position = position + 1 WHERE position >= ?",
+                (position,),
+            )
+            now = datetime.now(timezone.utc).isoformat()
+            cur = conn.execute(
+                "INSERT INTO clients (name, slug, logo, position, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    fields["name"],
+                    unique_slug(conn, fields["name"]),
+                    fields.get("logo"),
+                    position,
+                    now,
+                    now,
+                ),
+            )
+            client_id = cur.lastrowid
+            replace_photos(conn, client_id, fields.get("photos", []))
+            renumber(conn)
+        return jsonify(client=find_client(conn, client_id)), 201
+    finally:
+        conn.close()
+
+
+def find_client(conn, client_id):
+    for client in fetch_clients(conn):
+        if client["id"] == client_id:
+            return client
+    return None
+
+
+@app.put("/api/clients/<int:client_id>")
+@login_required
+def update_client(client_id):
+    require_csrf()
+    data = request.get_json(silent=True) or {}
+    fields, error = parse_client_payload(data, partial=True)
+    if error:
+        return jsonify(error=error), 400
+
+    conn = get_db()
+    try:
+        exists = conn.execute(
+            "SELECT id FROM clients WHERE id = ?", (client_id,)
+        ).fetchone()
+        if exists is None:
+            return jsonify(error="Client not found."), 404
+
+        with conn:
+            if "name" in fields:
+                conn.execute(
+                    "UPDATE clients SET name = ?, slug = ? WHERE id = ?",
+                    (fields["name"], unique_slug(conn, fields["name"], client_id), client_id),
+                )
+            if "logo" in fields:
+                conn.execute(
+                    "UPDATE clients SET logo = ? WHERE id = ?",
+                    (fields["logo"], client_id),
+                )
+            if "photos" in fields:
+                replace_photos(conn, client_id, fields["photos"])
+
+            if "position" in data:
+                try:
+                    target = int(data["position"])
+                except (TypeError, ValueError):
+                    target = None
+                if target is not None:
+                    order = [
+                        row["id"]
+                        for row in conn.execute(
+                            "SELECT id FROM clients ORDER BY position ASC, id ASC"
+                        )
+                    ]
+                    order.remove(client_id)
+                    order.insert(max(0, min(target, len(order))), client_id)
+                    conn.executemany(
+                        "UPDATE clients SET position = ? WHERE id = ?",
+                        [(i, cid) for i, cid in enumerate(order)],
+                    )
+
+            conn.execute(
+                "UPDATE clients SET updated_at = ? WHERE id = ?",
+                (datetime.now(timezone.utc).isoformat(), client_id),
+            )
+            renumber(conn)
+        return jsonify(client=find_client(conn, client_id))
+    finally:
+        conn.close()
+
+
+@app.delete("/api/clients/<int:client_id>")
+@login_required
+def delete_client(client_id):
+    require_csrf()
+    conn = get_db()
+    try:
+        with conn:
+            cur = conn.execute("DELETE FROM clients WHERE id = ?", (client_id,))
+            if cur.rowcount == 0:
+                return jsonify(error="Client not found."), 404
+            renumber(conn)
+        return jsonify(deleted=client_id)
+    finally:
+        conn.close()
+
+
+@app.post("/api/clients/reorder")
+@login_required
+def reorder_clients():
+    require_csrf()
+    data = request.get_json(silent=True) or {}
+    order = data.get("order")
+    if not isinstance(order, list) or not order:
+        return jsonify(error="Send an 'order' list of client ids."), 400
+
+    try:
+        order = [int(cid) for cid in order]
+    except (TypeError, ValueError):
+        return jsonify(error="Client ids must be integers."), 400
+
+    if len(set(order)) != len(order):
+        return jsonify(error="Duplicate ids in order."), 400
+
+    conn = get_db()
+    try:
+        known = {row["id"] for row in conn.execute("SELECT id FROM clients")}
+        # Reject a partial list outright: silently appending the missing
+        # ones would reshuffle rows the caller never saw.
+        if set(order) != known:
+            return jsonify(
+                error="Order must list every client exactly once.",
+                expected=len(known),
+                received=len(order),
+            ), 400
+
+        with conn:
+            conn.executemany(
+                "UPDATE clients SET position = ? WHERE id = ?",
+                [(i, cid) for i, cid in enumerate(order)],
+            )
+        return jsonify(clients=fetch_clients(conn))
+    finally:
+        conn.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -240,7 +544,15 @@ def admin_ping():
 # --------------------------------------------------------------------------- #
 def get_db():
     conn = sqlite3.connect(DB_PATH)
-    conn.execute("""
+    conn.row_factory = sqlite3.Row
+    # Off by default in SQLite, and the photo cascade depends on it.
+    conn.execute("PRAGMA foreign_keys = ON")
+    init_db(conn)
+    return conn
+
+
+def init_db(conn):
+    conn.executescript("""
         CREATE TABLE IF NOT EXISTS bookings (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             created_at TEXT NOT NULL,
@@ -254,9 +566,49 @@ def get_db():
             shoot_time TEXT NOT NULL,
             duration_hours INTEGER,
             message TEXT
-        )
+        );
+
+        CREATE TABLE IF NOT EXISTS clients (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            slug TEXT NOT NULL UNIQUE,
+            -- Which clients.js entry this row came from, or NULL if it was
+            -- created in the dashboard. Identity for the seed import lives
+            -- here rather than on `slug`, because slug follows the name and
+            -- renaming an imported client would otherwise make the next
+            -- import treat it as missing and insert a duplicate.
+            seed_key TEXT,
+            logo TEXT,
+            position INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS client_photos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            client_id INTEGER NOT NULL
+                REFERENCES clients(id) ON DELETE CASCADE,
+            filename TEXT NOT NULL,
+            position INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_clients_position
+            ON clients(position);
+        CREATE INDEX IF NOT EXISTS idx_photos_client
+            ON client_photos(client_id, position);
     """)
-    return conn
+
+    # Pick up seed_key on a clients table created before it existed.
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(clients)")}
+    if "seed_key" not in columns:
+        conn.execute("ALTER TABLE clients ADD COLUMN seed_key TEXT")
+
+    # Partial index: many dashboard-created clients hold NULL, but no two
+    # rows may claim the same clients.js entry.
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_clients_seed_key"
+        " ON clients(seed_key) WHERE seed_key IS NOT NULL"
+    )
 
 
 REQUIRED_FIELDS = ("name", "email")

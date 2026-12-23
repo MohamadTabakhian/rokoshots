@@ -126,10 +126,10 @@
                 <span class="adm-logo-placeholder">No logo</span>
               </div>
               <div class="adm-logo-actions">
-                <label class="adm-file-btn" for="admLogoInput">Choose file</label>
-                <input type="file" id="admLogoInput" accept="image/*" hidden>
+                <span class="adm-file-btn is-disabled" aria-disabled="true">Choose file</span>
+                <input type="file" id="admLogoInput" accept="image/*" hidden disabled>
                 <button type="button" class="adm-text-btn adm-danger-text" id="admLogoRemove" hidden>Remove</button>
-                <span class="adm-hint">SVG or PNG with a transparent background works best.</span>
+                <span class="adm-hint">Uploading a new logo needs the upload endpoint — not built yet. Existing logos can be removed.</span>
               </div>
             </div>
           </div>
@@ -140,15 +140,13 @@
               Photos <span class="adm-count-chip" id="admPhotoChip">0</span>
             </label>
 
-            <div class="adm-dropzone" id="admDropzone" tabindex="0" role="button"
-                 aria-label="Add photos — drag files here or press Enter to browse">
+            <div class="adm-dropzone is-disabled" id="admDropzone" aria-disabled="true">
               <div class="adm-dropzone-mark">&#8679;</div>
-              <p class="adm-dropzone-main">Drag photos here</p>
-              <p class="adm-dropzone-sub">or <span class="adm-dropzone-link">browse your files</span> — JPG, PNG or WEBP</p>
-              <input type="file" id="admPhotoInput" accept="image/*" multiple hidden>
+              <p class="adm-dropzone-main">Photo uploads coming next</p>
+              <p class="adm-dropzone-sub">The roster is live, but new files still need the upload endpoint.</p>
             </div>
 
-            <p class="adm-hint adm-photos-hint">Drag thumbnails to reorder. The first photo leads the row on the public page.</p>
+            <p class="adm-hint adm-photos-hint">Drag thumbnails to reorder, or remove one with &times;. The first photo leads the row on the public page. Press Save to apply.</p>
             <ul class="adm-thumbs" id="admThumbs"></ul>
           </div>
 
@@ -164,15 +162,15 @@
 
     </div>
 
-    <!-- Hand-off strip: shows the data the public page will consume -->
+    <!-- Hand-off strip -->
     <section class="adm-handoff">
       <div class="adm-handoff-copy">
-        <span class="rk-eyebrow">Not Connected Yet</span>
-        <p>Changes are saved in this browser only. Export the roster to hand it to the site, or reset back to what <code>clients.js</code> ships with today.</p>
+        <span class="rk-eyebrow">Saved On The Server</span>
+        <p>Edits here are written to the database straight away. The public Clients page still renders from <code>clients.js</code> — switching it over to this data is the next step.</p>
       </div>
       <div class="adm-handoff-actions">
+        <button type="button" class="adm-ghost-btn" id="admRefreshBtn">Reload From Server</button>
         <button type="button" class="adm-ghost-btn" id="admExportBtn">Export JSON</button>
-        <button type="button" class="adm-ghost-btn" id="admResetBtn">Reset To Current Site</button>
       </div>
     </section>
 
